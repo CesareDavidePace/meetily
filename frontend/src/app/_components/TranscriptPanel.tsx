@@ -10,6 +10,7 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import { speakerLabelOf } from '@/lib/speakers';
 
 /**
  * TranscriptPanel Component
@@ -45,6 +46,8 @@ export function TranscriptPanel({
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
+      speakerId: t.speaker_id ?? t.speaker,
+      speakerLabel: speakerLabelOf(t),
     })),
     [transcripts]
   );

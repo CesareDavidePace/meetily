@@ -862,6 +862,7 @@ impl AudioCapture {
             timestamp,
             chunk_id,
             device_type: self.device_type.clone(),
+            source_known: true,
         };
 
         // NOTE: Raw audio is NOT sent to recording saver to prevent echo
@@ -974,6 +975,80 @@ impl PipelineLogStats {
 
 /// VAD-driven audio processing pipeline
 /// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
+/// Per-window microphone/system energy on the VAD timeline, used to label each
+/// speech segment with the audio source that dominates it (microphone = the
+/// user, system = remote participants). Transcription still receives the mixed
+/// audio; only the segment's `device_type` is derived from this.
+struct SourceEnergyTimeline {
+    // (start_ms, end_ms, mic energy, system energy)
+    windows: VecDeque<(f64, f64, f64, f64)>,
+    position_ms: f64,
+    /// Start of the first window in which system audio carried any signal.
+    /// The system stream starts after the microphone; before it is live, a
+    /// silent system channel says nothing about who is speaking.
+    system_live_since_ms: Option<f64>,
+}
+
+impl SourceEnergyTimeline {
+    /// Without headphones the microphone also picks up remote speech from the
+    /// speakers and the mic normaliser can lift that echo, so system audio wins
+    /// unless the microphone is clearly louder. When the user talks, system
+    /// audio is near-silent, so the bias does not mislabel the user.
+    const MIC_DOMINANCE: f64 = 2.0;
+    /// Keep at most this much history (ms); segments are labelled long before.
+    const MAX_HISTORY_MS: f64 = 30.0 * 60.0 * 1000.0;
+
+    fn new() -> Self {
+        Self { windows: VecDeque::new(), position_ms: 0.0, system_live_since_ms: None }
+    }
+
+    fn energy(samples: &[f32]) -> f64 {
+        samples.iter().map(|x| (*x as f64) * (*x as f64)).sum()
+    }
+
+    fn push(&mut self, mic: &[f32], system: &[f32], duration_ms: f64) {
+        let start = self.position_ms;
+        self.position_ms += duration_ms;
+        let system_energy = Self::energy(system);
+        if self.system_live_since_ms.is_none() && system_energy > 1e-9 {
+            self.system_live_since_ms = Some(start);
+        }
+        self.windows.push_back((start, self.position_ms, Self::energy(mic), system_energy));
+        while self
+            .windows
+            .front()
+            .is_some_and(|w| w.1 < self.position_ms - Self::MAX_HISTORY_MS)
+        {
+            self.windows.pop_front();
+        }
+    }
+
+    /// None when the segment started before system audio was live.
+    fn dominant_source(&mut self, start_ms: f64, end_ms: f64) -> Option<DeviceType> {
+        let (mut mic, mut system) = (0.0, 0.0);
+        for &(w_start, w_end, w_mic, w_sys) in &self.windows {
+            let overlap = w_end.min(end_ms) - w_start.max(start_ms);
+            if overlap > 0.0 && w_end > w_start {
+                let weight = overlap / (w_end - w_start);
+                mic += w_mic * weight;
+                system += w_sys * weight;
+            }
+        }
+        // Later segments start after this one ends.
+        while self.windows.front().is_some_and(|w| w.1 <= start_ms) {
+            self.windows.pop_front();
+        }
+        match self.system_live_since_ms {
+            Some(live) if live <= start_ms => Some(if mic > system * Self::MIC_DOMINANCE {
+                DeviceType::Microphone
+            } else {
+                DeviceType::System
+            }),
+            _ => None,
+        }
+    }
+}
+
 pub struct AudioPipeline {
     receiver: mpsc::UnboundedReceiver<AudioChunk>,
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
@@ -988,6 +1063,8 @@ pub struct AudioPipeline {
     mixer: ProfessionalAudioMixer,
     // Recording sender for pre-mixed audio
     recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    // Speaker source attribution (mic vs system) for transcription segments
+    source_timeline: SourceEnergyTimeline,
 }
 
 impl AudioPipeline {
@@ -1063,6 +1140,7 @@ impl AudioPipeline {
             ring_buffer,
             mixer,
             recording_sender_for_mixed: None,  // Will be set by manager
+            source_timeline: SourceEnergyTimeline::new(),
         })
     }
 
@@ -1137,6 +1215,9 @@ impl AudioPipeline {
         // Previous 2x gain was causing excessive limiting/distortion
         let mixed_with_gain = mixed_clean;
 
+        let window_ms = mixed_with_gain.len() as f64 * 1000.0 / self.sample_rate as f64;
+        self.source_timeline.push(mic_window, sys_window, window_ms);
+
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
         match self.vad_processor.process_audio(&mixed_with_gain) {
             Ok(speech_segments) => {
@@ -1144,12 +1225,16 @@ impl AudioPipeline {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
                     if segment.samples.len() >= 800 {
                         self.log_stats.record_segment(duration_ms);
+                        let source = self
+                            .source_timeline
+                            .dominant_source(segment.start_timestamp_ms, segment.end_timestamp_ms);
                         let transcription_chunk = AudioChunk {
                             data: segment.samples,
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
+                            source_known: source.is_some(),
+                            device_type: source.unwrap_or(DeviceType::Microphone),
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
@@ -1172,6 +1257,7 @@ impl AudioPipeline {
                 timestamp,
                 chunk_id: self.chunk_id_counter,
                 device_type: DeviceType::Microphone,  // Mixed audio
+                source_known: false,
             };
             let _ = sender.send(recording_chunk);
         }
@@ -1186,12 +1272,16 @@ impl AudioPipeline {
                     let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
                     if segment.samples.len() >= 800 {
                         self.log_stats.record_segment(duration_ms);
+                        let source = self
+                            .source_timeline
+                            .dominant_source(segment.start_timestamp_ms, segment.end_timestamp_ms);
                         let transcription_chunk = AudioChunk {
                             data: segment.samples,
                             sample_rate: 16000,
                             timestamp: segment.start_timestamp_ms / 1000.0,
                             chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
+                            source_known: source.is_some(),
+                            device_type: source.unwrap_or(DeviceType::Microphone),
                         };
                         if self.transcription_sender.send(transcription_chunk).is_err() {
                             self.log_stats.send_failures += 1;
@@ -1326,6 +1416,7 @@ impl AudioPipelineManager {
                 timestamp: 0.0,
                 chunk_id: u64::MAX, // Special ID to indicate flush
                 device_type: super::recording_state::DeviceType::Microphone,
+                source_known: false,
             };
 
             if let Err(e) = sender.send(flush_chunk) {
@@ -1346,6 +1437,7 @@ impl AudioPipelineManager {
                         timestamp: 0.0,
                         chunk_id: u64::MAX - (i as u64),
                         device_type: super::recording_state::DeviceType::Microphone,
+                        source_known: false,
                     };
                     let _ = sender.send(additional_flush);
                 }
@@ -1400,6 +1492,50 @@ impl Default for AudioPipelineManager {
         Self::new()
     }
 }
+#[cfg(test)]
+mod source_timeline_tests {
+    use super::*;
+
+    #[test]
+    fn labels_segments_by_dominant_source() {
+        let mut t = SourceEnergyTimeline::new();
+        t.push(&[0.01; 100], &[0.001; 100], 600.0); // system stream live, quiet
+        t.push(&[0.5; 100], &[0.0; 100], 600.0); // user talking
+        t.push(&[0.01; 100], &[0.3; 100], 600.0); // remote talking
+        t.push(&[0.2; 100], &[0.2; 100], 600.0); // echo-level overlap
+        assert_eq!(t.dominant_source(600.0, 1200.0), Some(DeviceType::Microphone));
+        assert_eq!(t.dominant_source(1200.0, 1800.0), Some(DeviceType::System));
+        assert_eq!(t.dominant_source(1800.0, 2400.0), Some(DeviceType::System));
+    }
+
+    #[test]
+    fn source_is_unknown_until_system_audio_is_live() {
+        let mut t = SourceEnergyTimeline::new();
+        // Remote speech heard by the microphone before the system stream starts.
+        t.push(&[0.3; 10], &[0.0; 10], 600.0);
+        t.push(&[0.3; 10], &[0.0; 10], 600.0);
+        assert_eq!(t.dominant_source(0.0, 1200.0), None);
+        t.push(&[0.05; 10], &[0.3; 10], 600.0);
+        assert_eq!(t.dominant_source(1200.0, 1800.0), Some(DeviceType::System));
+        // Without system audio at all (no meeting app), sources stay unknown.
+        let mut t = SourceEnergyTimeline::new();
+        t.push(&[0.5; 10], &[0.0; 10], 600.0);
+        assert_eq!(t.dominant_source(0.0, 600.0), None);
+    }
+
+    #[test]
+    fn weighs_partial_window_overlap_and_prunes_history() {
+        let mut t = SourceEnergyTimeline::new();
+        t.push(&[1.0; 10], &[0.001; 10], 600.0);
+        t.push(&[0.0; 10], &[1.0; 10], 600.0);
+        // Mostly inside the second window.
+        assert_eq!(t.dominant_source(500.0, 1200.0), Some(DeviceType::System));
+        assert_eq!(t.windows.len(), 2);
+        t.dominant_source(700.0, 900.0);
+        assert_eq!(t.windows.len(), 1);
+    }
+}
+
 #[cfg(test)]
 mod policy_tests {
     use super::*;

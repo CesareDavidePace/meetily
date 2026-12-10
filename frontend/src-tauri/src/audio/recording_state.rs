@@ -22,6 +22,9 @@ pub struct AudioChunk {
     pub timestamp: f64,
     pub chunk_id: u64,
     pub device_type: DeviceType,
+    /// For mixed transcription segments: whether `device_type` reliably says
+    /// which side spoke (false while the system-audio stream is not yet live).
+    pub source_known: bool,
 }
 
 /// Processed audio chunk (post-VAD) for recording
@@ -452,6 +455,7 @@ mod linux_capture_error_tests {
             timestamp: 1.0,
             chunk_id: 1,
             device_type: DeviceType::Microphone,
+            source_known: true,
         }
     }
 

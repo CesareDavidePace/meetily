@@ -52,6 +52,7 @@ pub mod groq;
 pub mod openrouter;
 pub mod parakeet_engine;
 pub mod state;
+pub mod speaker;
 pub mod summary;
 pub mod tray;
 pub mod utils;
@@ -789,6 +790,20 @@ pub fn run() {
             parakeet_engine::commands::parakeet_cancel_download,
             parakeet_engine::commands::parakeet_delete_corrupted_model,
             parakeet_engine::commands::open_parakeet_models_folder,
+            // Speaker identification commands
+            speaker::commands::speaker_model_status,
+            speaker::commands::speaker_download_model,
+            speaker::commands::speaker_delete_model,
+            speaker::commands::speaker_list_profiles,
+            speaker::commands::speaker_get_meeting_speakers,
+            speaker::commands::speaker_rename,
+            speaker::commands::speaker_set_self,
+            speaker::commands::speaker_delete_profile,
+            speaker::commands::speaker_set_segment_speaker,
+            speaker::commands::speaker_identify_meeting,
+            speaker::commands::speaker_get_clip,
+            speaker::commands::speaker_enroll_self,
+            speaker::commands::speaker_has_self_voice,
             // Parallel processing commands
             whisper_engine::parallel_commands::initialize_parallel_processor,
             whisper_engine::parallel_commands::start_parallel_processing,

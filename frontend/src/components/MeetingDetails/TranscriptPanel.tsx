@@ -5,6 +5,7 @@ import { TranscriptView } from '@/components/TranscriptView';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { useMemo } from 'react';
+import { speakerLabelOf } from '@/lib/speakers';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -61,6 +62,8 @@ export function TranscriptPanel({
       endTime: t.audio_end_time,
       text: t.text,
       confidence: t.confidence,
+      speakerId: t.speaker_id ?? t.speaker,
+      speakerLabel: speakerLabelOf(t),
     }));
   }, [transcripts, usePagination, segments]);
 

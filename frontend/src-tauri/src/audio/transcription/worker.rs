@@ -172,6 +172,16 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    // Speaker attribution: dominant audio source ("mic" / "system") and, when the
+    // voice model is available, the identified speaker profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
@@ -199,6 +209,11 @@ pub fn start_transcription_task<R: Runtime>(
             }
         };
 
+        // Shared by the workers so speakers stay consistent across segments.
+        let speaker_session = Arc::new(tokio::sync::Mutex::new(
+            crate::speaker::session::LiveSpeakerSession::start(&app).await,
+        ));
+
         const NUM_WORKERS: usize = 1;
         let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
@@ -216,6 +231,7 @@ pub fn start_transcription_task<R: Runtime>(
             let work_receiver_clone = work_receiver.clone();
             let chunks_completed_clone = chunks_completed.clone();
             let chunks_queued_clone = chunks_queued.clone();
+            let speaker_session_clone = speaker_session.clone();
 
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
@@ -235,6 +251,15 @@ pub fn start_transcription_task<R: Runtime>(
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
+                    let speaker_source = match (chunk.source_known, &chunk.device_type) {
+                        (false, _) => crate::speaker::Source::Unknown,
+                        (true, crate::audio::recording_state::DeviceType::Microphone) => crate::speaker::Source::Mic,
+                        (true, crate::audio::recording_state::DeviceType::System) => crate::speaker::Source::System,
+                    };
+                    // Pipeline segments are already 16kHz speech.
+                    let speaker_samples = (chunk.sample_rate == 16000
+                        && speaker_session_clone.lock().await.is_enabled())
+                    .then(|| chunk.data.clone());
 
                     if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
@@ -267,6 +292,17 @@ pub fn start_transcription_task<R: Runtime>(
                                         stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
                                     }
 
+                                    let speaker = speaker_session_clone
+                                        .lock()
+                                        .await
+                                        .attribute(
+                                            speaker_samples,
+                                            speaker_source,
+                                            chunk_timestamp,
+                                            chunk_timestamp + chunk_duration,
+                                        )
+                                        .await;
+
                                     let sequence_id =
                                         SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
                                     let update = TranscriptUpdate {
@@ -280,6 +316,10 @@ pub fn start_transcription_task<R: Runtime>(
                                         audio_start_time: chunk_timestamp,
                                         audio_end_time: chunk_timestamp + chunk_duration,
                                         duration: chunk_duration,
+                                        speaker: speaker_source.as_db_str().map(str::to_string),
+                                        speaker_id: speaker.as_ref().map(|a| a.speaker_id.clone()),
+                                        speaker_name: speaker.as_ref().and_then(|a| a.speaker_name.clone()),
+                                        speaker_label: speaker.map(|a| a.label),
                                     };
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
@@ -365,6 +405,11 @@ pub fn start_transcription_task<R: Runtime>(
             if handle.await.is_err() {
                 error!("Transcription worker panicked");
             }
+        }
+
+        match Arc::try_unwrap(speaker_session) {
+            Ok(session) => session.into_inner().finish().await,
+            Err(_) => warn!("Speaker session still shared at shutdown; voice profiles not saved"),
         }
 
         const MAX_VERIFICATION_ATTEMPTS: u32 = 10;

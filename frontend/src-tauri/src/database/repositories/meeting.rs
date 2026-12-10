@@ -82,16 +82,23 @@ impl MeetingsRepository {
 
             transaction.commit().await?;
 
+            let speaker_labels = crate::speaker::repository::SpeakerRepository::meeting_labels(pool, meeting_id)
+                .await
+                .unwrap_or_default();
+
             // Convert Transcript to MeetingTranscript
             let meeting_transcripts = transcripts
                 .into_iter()
                 .map(|t| MeetingTranscript {
+                    speaker_label: t.speaker_id.as_ref().and_then(|id| speaker_labels.get(id).cloned()),
                     id: t.id,
                     text: t.transcript,
                     timestamp: t.timestamp,
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    speaker: t.speaker,
+                    speaker_id: t.speaker_id,
                 })
                 .collect::<Vec<_>>();
 

@@ -17,6 +17,7 @@ import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useTranscriptRecovery } from '@/hooks/useTranscriptRecovery';
 import { TranscriptRecovery } from '@/components/TranscriptRecovery';
+import { VoiceSetupPrompt } from '@/components/VoiceSetupDialog';
 import { indexedDBService } from '@/services/indexedDBService';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
@@ -190,6 +191,8 @@ export default function Home() {
 
   return (
     <div className="flex flex-col h-screen bg-gray-50">
+      {/* One-time prompt to record the user's voice for speaker recognition */}
+      <VoiceSetupPrompt />
       {/* All Modals supported*/}
       <SettingsModals
         modals={modals}
