@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { Download, Loader2, Mic, Play, ScanFace, Square, Trash2, UserCheck } from 'lucide-react';
+import { Download, Loader2, Mic, Play, ScanFace, Sparkles, Square, Trash2, UserCheck } from 'lucide-react';
 import { VoiceSetupDialog } from '@/components/VoiceSetupDialog';
 import {
   Dialog,
@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
   MeetingSpeaker,
+  NameSuggestionResult,
   SpeakerModelStatus,
   speakerColorClass,
   speakerService,
@@ -44,6 +45,43 @@ export function SpeakersDialog({
   const [identifyPercent, setIdentifyPercent] = useState<number | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [voiceSetupOpen, setVoiceSetupOpen] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestions, setSuggestions] = useState<NameSuggestionResult | null>(null);
+
+  useEffect(() => {
+    if (!open) setSuggestions(null);
+  }, [open]);
+
+  const suggestNames = async () => {
+    setSuggesting(true);
+    try {
+      const result = await speakerService.suggestNames(meetingId);
+      setSuggestions(result);
+      if (result.suggestions.length === 0) {
+        toast.info('No names found in the transcript', {
+          description: result.ai_used
+            ? 'Nobody introduces themselves or is called by name.'
+            : 'Only self-introductions were checked: configure a summary model for better suggestions.',
+        });
+      }
+    } catch (error) {
+      toast.error('Could not suggest names', { description: String(error) });
+    } finally {
+      setSuggesting(false);
+    }
+  };
+
+  const acceptSuggestion = async (speaker: MeetingSpeaker, name: string) => {
+    try {
+      await speakerService.rename(speaker.speaker_id, name);
+      setSuggestions(prev =>
+        prev && { ...prev, suggestions: prev.suggestions.filter(s => s.speaker_id !== speaker.speaker_id) }
+      );
+      await changed();
+    } catch (error) {
+      toast.error('Could not rename speaker', { description: String(error) });
+    }
+  };
   const hasSelf = speakers.some(s => s.is_self);
   const audioRef = useRef<{ audio: HTMLAudioElement; url: string } | null>(null);
 
@@ -263,6 +301,27 @@ export function SpeakersDialog({
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
+                {(() => {
+                  const suggestion = !speaker.name
+                    ? suggestions?.suggestions.find(s => s.speaker_id === speaker.speaker_id)
+                    : undefined;
+                  if (!suggestion) return null;
+                  return (
+                    <div className="mt-2 ml-10 flex items-start gap-2 rounded bg-amber-50 px-2 py-1.5 text-xs text-gray-700">
+                      <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      <div className="flex-1">
+                        Probably <b>{suggestion.name}</b>
+                        <span className="text-gray-500"> ({suggestion.confidence})</span>
+                        {suggestion.evidence && (
+                          <span className="block italic text-gray-500">“{suggestion.evidence}”</span>
+                        )}
+                      </div>
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => acceptSuggestion(speaker, suggestion.name)}>
+                        Accept
+                      </Button>
+                    </div>
+                  );
+                })()}
                 {speaker.sample_text && (
                   <p className="mt-1 pl-10 text-xs italic text-gray-500 line-clamp-2">
                     “{speaker.sample_text}” · {speaker.segment_count} line{speaker.segment_count === 1 ? '' : 's'}
@@ -272,6 +331,20 @@ export function SpeakersDialog({
             ))
           )}
         </div>
+
+        {speakers.some(s => !s.name && !s.is_self) && (
+          <div className="flex items-center justify-between border-t pt-3">
+            <p className="text-xs text-gray-500 pr-4">
+              Find names people say in the meeting (“sono Giulia”, “Marco, tu cosa ne pensi?”).
+              Uses your summary model, so the transcript is sent wherever it runs.
+              {suggestions && !suggestions.ai_used && ' Summary model unavailable: only self-introductions were checked.'}
+            </p>
+            <Button size="sm" variant="outline" onClick={suggestNames} disabled={busy || suggesting}>
+              {suggesting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Sparkles className="mr-2 h-4 w-4" />}
+              Suggest names
+            </Button>
+          </div>
+        )}
 
         {model?.downloaded && (
           <div className="flex items-center justify-between border-t pt-3">

@@ -805,6 +805,7 @@ pub fn run() {
             speaker::commands::speaker_enroll_self,
             speaker::commands::speaker_has_self_voice,
             speaker::commands::speaker_get_preferences,
+            speaker::commands::speaker_suggest_names,
             speaker::commands::speaker_set_preferences,
             speaker::commands::speaker_forget_unnamed,
             speaker::commands::speaker_delete_all_voice_data,

@@ -30,6 +30,22 @@ export interface VoiceProfile {
   updated_at: string;
 }
 
+export interface NameSuggestion {
+  speaker_id: string;
+  label: string;
+  name: string;
+  /** Transcript line supporting the suggestion. */
+  evidence: string;
+  confidence: 'high' | 'medium' | 'low';
+  source: 'ai' | 'rules';
+}
+
+export interface NameSuggestionResult {
+  suggestions: NameSuggestion[];
+  ai_used: boolean;
+  ai_unavailable_reason: string | null;
+}
+
 export interface SpeakerPreferences {
   /** Recognise voices across meetings even if never named (off by default). */
   recognise_unnamed_voices: boolean;
@@ -108,6 +124,9 @@ export const speakerService = {
   enrollSelf: (name: string, seconds: number) =>
     invoke<string>('speaker_enroll_self', { name: name.trim() || null, seconds }),
   hasSelfVoice: () => invoke<boolean>('speaker_has_self_voice'),
+  /** Names inferred from the transcript; nothing is renamed until accepted. */
+  suggestNames: (meetingId: string) =>
+    invoke<NameSuggestionResult>('speaker_suggest_names', { meetingId }),
   getPreferences: () => invoke<SpeakerPreferences>('speaker_get_preferences'),
   setPreferences: (preferences: SpeakerPreferences) =>
     invoke<void>('speaker_set_preferences', { preferences }),

@@ -89,6 +89,19 @@ pub async fn speaker_set_segment_speaker(
         .map_err(|e| user_error("Could not update segment speaker", e))
 }
 
+/// Names for the meeting's unnamed speakers, inferred from the transcript.
+/// Suggestions only: nothing is renamed until the user accepts one.
+#[tauri::command]
+pub async fn speaker_suggest_names<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    meeting_id: String,
+) -> Result<super::names::SuggestionResult, String> {
+    super::names::suggest_names(&app, state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| user_error("Could not suggest names", e))
+}
+
 #[tauri::command]
 pub async fn speaker_get_preferences<R: Runtime>(app: AppHandle<R>) -> Result<super::preferences::SpeakerPreferences, String> {
     Ok(super::preferences::load(&app))
