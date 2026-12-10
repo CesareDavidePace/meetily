@@ -57,10 +57,23 @@ fn truncate_chars(text: &str, max: usize) -> String {
 pub struct SpeakerRepository;
 
 impl SpeakerRepository {
-    pub async fn load_known(pool: &SqlitePool) -> Result<Vec<KnownProfile>, sqlx::Error> {
+    /// Voice profiles to match against. Unless `include_unnamed`, only named
+    /// voices and the user's own are recognised across meetings; unnamed
+    /// voices already attributed in `meeting_id` are included so that
+    /// re-identifying a meeting keeps its speakers.
+    pub async fn load_known(
+        pool: &SqlitePool,
+        include_unnamed: bool,
+        meeting_id: Option<&str>,
+    ) -> Result<Vec<KnownProfile>, sqlx::Error> {
         let rows: Vec<(String, Option<String>, bool, Option<Vec<u8>>, i64)> = sqlx::query_as(
-            "SELECT id, name, is_self, embedding, sample_count FROM speaker_profiles WHERE embedding IS NOT NULL",
+            "SELECT id, name, is_self, embedding, sample_count FROM speaker_profiles
+             WHERE embedding IS NOT NULL
+               AND (? OR name IS NOT NULL OR is_self = 1
+                    OR id IN (SELECT speaker_id FROM transcripts WHERE meeting_id = ?))",
         )
+        .bind(include_unnamed)
+        .bind(meeting_id)
         .fetch_all(pool)
         .await?;
         Ok(rows
@@ -359,6 +372,32 @@ impl SpeakerRepository {
         Ok(id)
     }
 
+    /// Forget the voice prints of everyone the user has not named. Lines keep
+    /// their grouping ("Speaker N") but those voices are no longer recognised.
+    pub async fn forget_unnamed(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query("DELETE FROM speaker_profiles WHERE name IS NULL AND is_self = 0")
+            .execute(pool)
+            .await?
+            .rows_affected())
+    }
+
+    /// Delete every voice print and name. Lines keep their grouping only.
+    pub async fn delete_all_voice_data(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query("DELETE FROM speaker_profiles").execute(pool).await?.rows_affected())
+    }
+
+    /// Drop unnamed voices no transcript line points to any more (left behind
+    /// when a meeting is re-identified or deleted).
+    pub async fn prune_unreferenced_unnamed(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+        Ok(sqlx::query(
+            "DELETE FROM speaker_profiles WHERE name IS NULL AND is_self = 0
+             AND id NOT IN (SELECT speaker_id FROM transcripts WHERE speaker_id IS NOT NULL)",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected())
+    }
+
     /// Whether the user has recorded or marked their own voice.
     pub async fn has_self_voice(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
         let row: Option<(String,)> =
@@ -499,7 +538,7 @@ mod tests {
 
         // Naming a voice makes it recognisable by name in later meetings.
         assert_eq!(SpeakerRepository::rename(&pool, "a", "Marco").await.unwrap(), "a");
-        let known = SpeakerRepository::load_known(&pool).await.unwrap();
+        let known = SpeakerRepository::load_known(&pool, false, None).await.unwrap();
         assert_eq!(known.iter().find(|k| k.id == "a").unwrap().name.as_deref(), Some("Marco"));
 
         // Giving another voice the same name merges it into the existing profile.
@@ -540,7 +579,7 @@ mod tests {
 
         let id = SpeakerRepository::save_self_voice(&pool, &[1.0, 0.0], Some("cesare")).await.unwrap();
         assert!(SpeakerRepository::has_self_voice(&pool).await.unwrap());
-        let known = SpeakerRepository::load_known(&pool).await.unwrap();
+        let known = SpeakerRepository::load_known(&pool, true, None).await.unwrap();
         assert_eq!(known.len(), 1);
         assert!(known[0].is_self);
         assert_eq!(known[0].centroid, vec![1.0, 0.0], "enrolled print is not averaged");
@@ -550,8 +589,39 @@ mod tests {
         // Re-enrolling updates the same profile and keeps the name.
         let again = SpeakerRepository::save_self_voice(&pool, &[0.6, 0.8], None).await.unwrap();
         assert_eq!(again, id);
-        let known = SpeakerRepository::load_known(&pool).await.unwrap();
+        let known = SpeakerRepository::load_known(&pool, true, None).await.unwrap();
         assert_eq!(known[0].name.as_deref(), Some("cesare"));
+    }
+
+    #[tokio::test]
+    async fn privacy_controls_limit_and_erase_voice_prints() {
+        let pool = test_pool().await;
+        SpeakerRepository::apply_updates(
+            &pool,
+            &[update("me", &[1.0, 0.0], true), update("named", &[0.0, 1.0], false), update("anon", &[0.6, 0.8], false), update("stale", &[0.8, 0.6], false)],
+        )
+        .await
+        .unwrap();
+        SpeakerRepository::rename(&pool, "named", "Marco").await.unwrap();
+        add_segment(&pool, "t1", 0.0, "anon").await;
+
+        let ids = |known: Vec<KnownProfile>| {
+            let mut ids: Vec<String> = known.into_iter().map(|k| k.id).collect();
+            ids.sort();
+            ids
+        };
+        // By default unnamed voices are not recognised in other meetings...
+        assert_eq!(ids(SpeakerRepository::load_known(&pool, false, None).await.unwrap()), ["me", "named"]);
+        // ...but stay matched within their own meeting, and when opted in.
+        assert_eq!(ids(SpeakerRepository::load_known(&pool, false, Some("m1")).await.unwrap()), ["anon", "me", "named"]);
+        assert_eq!(SpeakerRepository::load_known(&pool, true, None).await.unwrap().len(), 4);
+
+        assert_eq!(SpeakerRepository::prune_unreferenced_unnamed(&pool).await.unwrap(), 1); // "stale"
+        assert_eq!(SpeakerRepository::forget_unnamed(&pool).await.unwrap(), 1); // "anon"
+        // Lines keep their grouping after the voice print is gone.
+        assert_eq!(SpeakerRepository::meeting_labels(&pool, "m1").await.unwrap()["anon"], "Speaker 1");
+        assert_eq!(SpeakerRepository::delete_all_voice_data(&pool).await.unwrap(), 2);
+        assert!(SpeakerRepository::list_profiles(&pool).await.unwrap().is_empty());
     }
 
     #[tokio::test]

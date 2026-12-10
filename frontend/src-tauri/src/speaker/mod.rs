@@ -13,6 +13,7 @@ pub mod commands;
 pub mod embedder;
 pub mod enroll;
 pub mod fbank;
+pub mod preferences;
 pub mod repository;
 pub mod session;
 pub mod tracker;

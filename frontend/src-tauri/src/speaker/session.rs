@@ -31,7 +31,13 @@ impl LiveSpeakerSession {
         let pool = pool(app);
         let embedder = get_embedder(app);
         let known = match (&embedder, &pool) {
-            (Some(_), Some(pool)) => SpeakerRepository::load_known(pool).await.unwrap_or_else(|e| {
+            (Some(_), Some(pool)) => SpeakerRepository::load_known(
+                pool,
+                super::preferences::load(app).recognise_unnamed_voices,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| {
                 warn!("Could not load voice profiles: {}", e);
                 Vec::new()
             }),
@@ -111,7 +117,8 @@ pub async fn identify_meeting<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) 
     if segments.is_empty() {
         return Ok(Vec::new());
     }
-    let known = SpeakerRepository::load_known(&pool).await?;
+    let include_unnamed = super::preferences::load(app).recognise_unnamed_voices;
+    let known = SpeakerRepository::load_known(&pool, include_unnamed, Some(meeting_id)).await?;
     let mut tracker = SpeakerTracker::new(known);
 
     let total = segments.len();
@@ -145,6 +152,7 @@ pub async fn identify_meeting<R: Runtime>(app: &AppHandle<R>, meeting_id: &str) 
     let new_profiles: Vec<_> = tracker.profile_updates().into_iter().filter(|u| u.is_new).collect();
     SpeakerRepository::apply_updates(&pool, &new_profiles).await?;
     SpeakerRepository::assign_segments(&pool, &assignments).await?;
+    SpeakerRepository::prune_unreferenced_unnamed(&pool).await?;
     emit(100);
     info!("Offline speaker identification done; segments={} new_profiles={}", total, new_profiles.len());
     Ok(SpeakerRepository::meeting_speakers(&pool, meeting_id).await?)

@@ -89,6 +89,35 @@ pub async fn speaker_set_segment_speaker(
         .map_err(|e| user_error("Could not update segment speaker", e))
 }
 
+#[tauri::command]
+pub async fn speaker_get_preferences<R: Runtime>(app: AppHandle<R>) -> Result<super::preferences::SpeakerPreferences, String> {
+    Ok(super::preferences::load(&app))
+}
+
+#[tauri::command]
+pub async fn speaker_set_preferences<R: Runtime>(
+    app: AppHandle<R>,
+    preferences: super::preferences::SpeakerPreferences,
+) -> Result<(), String> {
+    super::preferences::save(&app, &preferences).map_err(|e| user_error("Could not save preferences", e))
+}
+
+/// Forget the voice prints of everyone not named. Returns how many.
+#[tauri::command]
+pub async fn speaker_forget_unnamed(state: State<'_, AppState>) -> Result<u64, String> {
+    SpeakerRepository::forget_unnamed(state.db_manager.pool())
+        .await
+        .map_err(|e| user_error("Could not forget unnamed voices", e))
+}
+
+/// Delete every voice print and speaker name. Returns how many profiles.
+#[tauri::command]
+pub async fn speaker_delete_all_voice_data(state: State<'_, AppState>) -> Result<u64, String> {
+    SpeakerRepository::delete_all_voice_data(state.db_manager.pool())
+        .await
+        .map_err(|e| user_error("Could not delete voice data", e))
+}
+
 /// Record the user's voice from the microphone and save it as their profile.
 #[tauri::command]
 pub async fn speaker_enroll_self<R: Runtime>(

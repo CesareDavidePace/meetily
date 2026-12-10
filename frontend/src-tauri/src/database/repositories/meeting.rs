@@ -33,6 +33,10 @@ impl MeetingsRepository {
                         "Successfully deleted meeting {} and all associated data",
                         meeting_id
                     );
+                    // Voice prints of unnamed people heard only in this meeting.
+                    if let Err(e) = crate::speaker::repository::SpeakerRepository::prune_unreferenced_unnamed(pool).await {
+                        error!("Failed to prune voice profiles after deleting meeting: {}", e);
+                    }
                     Ok(true)
                 } else {
                     transaction.rollback().await?;
