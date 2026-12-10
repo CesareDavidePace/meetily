@@ -16,6 +16,7 @@ pub mod fbank;
 pub mod names;
 pub mod preferences;
 pub mod repository;
+pub mod segmenter;
 pub mod session;
 pub mod tracker;
 

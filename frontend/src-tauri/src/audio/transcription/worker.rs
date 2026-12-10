@@ -248,113 +248,116 @@ pub fn start_transcription_task<R: Runtime>(
                         .max_queue_depth
                         .max(queued.saturating_sub(completed_before));
 
-                    let chunk_timestamp = chunk.timestamp;
-                    let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
-                    let speaker_source = match (chunk.source_known, &chunk.device_type) {
-                        (false, _) => crate::speaker::Source::Unknown,
-                        (true, crate::audio::recording_state::DeviceType::Microphone) => crate::speaker::Source::Mic,
-                        (true, crate::audio::recording_state::DeviceType::System) => crate::speaker::Source::System,
-                    };
-                    // Pipeline segments are already 16kHz speech.
-                    let speaker_samples = (chunk.sample_rate == 16000
-                        && speaker_session_clone.lock().await.is_enabled())
-                    .then(|| chunk.data.clone());
+                    // A long segment may hold more than one voice: transcribe each part on its own.
+                    for chunk in split_chunk_by_speaker(&speaker_session_clone, chunk).await {
+                        let chunk_timestamp = chunk.timestamp;
+                        let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
+                        let speaker_source = match (chunk.source_known, &chunk.device_type) {
+                            (false, _) => crate::speaker::Source::Unknown,
+                            (true, crate::audio::recording_state::DeviceType::Microphone) => crate::speaker::Source::Mic,
+                            (true, crate::audio::recording_state::DeviceType::System) => crate::speaker::Source::System,
+                        };
+                        // Pipeline segments are already 16kHz speech.
+                        let speaker_samples = (chunk.sample_rate == 16000
+                            && speaker_session_clone.lock().await.is_enabled())
+                        .then(|| chunk.data.clone());
 
-                    if !engine_clone.is_model_loaded().await {
-                        stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                    } else {
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
-                            Ok((transcript, confidence_opt, is_partial)) => {
-                                if let Some(confidence) = confidence_opt {
-                                    stats.confidence_total += confidence as f64;
-                                    stats.confidence_count += 1;
-                                }
-
-                                if should_emit_transcript(&transcript) {
-                                    if SPEECH_DETECTED_EMITTED
-                                        .compare_exchange(
-                                            false,
-                                            true,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        )
-                                        .is_ok()
-                                        && app_clone
-                                            .emit(
-                                                "speech-detected",
-                                                serde_json::json!({
-                                                    "message": "Speech activity detected"
-                                                }),
-                                            )
-                                            .is_err()
-                                    {
-                                        stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
+                        if !engine_clone.is_model_loaded().await {
+                            stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                        } else {
+                            match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone).await {
+                                Ok((transcript, confidence_opt, is_partial)) => {
+                                    if let Some(confidence) = confidence_opt {
+                                        stats.confidence_total += confidence as f64;
+                                        stats.confidence_count += 1;
                                     }
 
-                                    let speaker = speaker_session_clone
-                                        .lock()
-                                        .await
-                                        .attribute(
-                                            speaker_samples,
-                                            speaker_source,
-                                            chunk_timestamp,
-                                            chunk_timestamp + chunk_duration,
-                                        )
-                                        .await;
+                                    if should_emit_transcript(&transcript) {
+                                        if SPEECH_DETECTED_EMITTED
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                            && app_clone
+                                                .emit(
+                                                    "speech-detected",
+                                                    serde_json::json!({
+                                                        "message": "Speech activity detected"
+                                                    }),
+                                                )
+                                                .is_err()
+                                        {
+                                            stats.record_failure(WorkerFailureCategory::SpeechDetectedEmit);
+                                        }
 
-                                    let sequence_id =
-                                        SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
-                                    let update = TranscriptUpdate {
-                                        text: transcript,
-                                        timestamp: format_current_timestamp(),
-                                        source: "Audio".to_string(),
-                                        sequence_id,
-                                        chunk_start_time: chunk_timestamp,
-                                        is_partial,
-                                        confidence: confidence_opt.unwrap_or(0.85),
-                                        audio_start_time: chunk_timestamp,
-                                        audio_end_time: chunk_timestamp + chunk_duration,
-                                        duration: chunk_duration,
-                                        speaker: speaker_source.as_db_str().map(str::to_string),
-                                        speaker_id: speaker.as_ref().map(|a| a.speaker_id.clone()),
-                                        speaker_name: speaker.as_ref().and_then(|a| a.speaker_name.clone()),
-                                        speaker_label: speaker.map(|a| a.label),
-                                    };
+                                        let speaker = speaker_session_clone
+                                            .lock()
+                                            .await
+                                            .attribute(
+                                                speaker_samples,
+                                                speaker_source,
+                                                chunk_timestamp,
+                                                chunk_timestamp + chunk_duration,
+                                            )
+                                            .await;
 
-                                    if app_clone.emit("transcript-update", &update).is_ok() {
-                                        stats.emitted += 1;
-                                        #[cfg(debug_assertions)]
-                                        if should_log_transcript_snippet(stats.emitted) {
-                                            debug!(
-                                                "accepted transcript result #{}: {}",
-                                                stats.emitted,
-                                                crate::utils::log_snippet(&update.text, 200)
-                                            );
+                                        let sequence_id =
+                                            SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst);
+                                        let update = TranscriptUpdate {
+                                            text: transcript,
+                                            timestamp: format_current_timestamp(),
+                                            source: "Audio".to_string(),
+                                            sequence_id,
+                                            chunk_start_time: chunk_timestamp,
+                                            is_partial,
+                                            confidence: confidence_opt.unwrap_or(0.85),
+                                            audio_start_time: chunk_timestamp,
+                                            audio_end_time: chunk_timestamp + chunk_duration,
+                                            duration: chunk_duration,
+                                            speaker: speaker_source.as_db_str().map(str::to_string),
+                                            speaker_id: speaker.as_ref().map(|a| a.speaker_id.clone()),
+                                            speaker_name: speaker.as_ref().and_then(|a| a.speaker_name.clone()),
+                                            speaker_label: speaker.map(|a| a.label),
+                                        };
+
+                                        if app_clone.emit("transcript-update", &update).is_ok() {
+                                            stats.emitted += 1;
+                                            #[cfg(debug_assertions)]
+                                            if should_log_transcript_snippet(stats.emitted) {
+                                                debug!(
+                                                    "accepted transcript result #{}: {}",
+                                                    stats.emitted,
+                                                    crate::utils::log_snippet(&update.text, 200)
+                                                );
+                                            }
+                                        } else {
+                                            stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
                                         }
                                     } else {
-                                        stats.record_failure(WorkerFailureCategory::TranscriptUpdateEmit);
+                                        stats.empty += 1;
                                     }
-                                } else {
-                                    stats.empty += 1;
                                 }
-                            }
-                            Err(TranscriptionError::AudioTooShort { .. }) => {
-                                stats.too_short += 1;
-                            }
-                            Err(TranscriptionError::ModelNotLoaded) => {
-                                stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                            }
-                            Err(error @ TranscriptionError::EngineFailed(_)) => {
-                                stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                warn!("Transcription engine failed: {}", error);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
-                            }
-                            Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
-                                stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
-                                let _ =
-                                    app_clone.emit("transcription-warning", error.to_string());
+                                Err(TranscriptionError::AudioTooShort { .. }) => {
+                                    stats.too_short += 1;
+                                }
+                                Err(TranscriptionError::ModelNotLoaded) => {
+                                    stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
+                                }
+                                Err(error @ TranscriptionError::EngineFailed(_)) => {
+                                    stats.record_failure(WorkerFailureCategory::EngineFailed);
+                                    warn!("Transcription engine failed: {}", error);
+                                    let _ =
+                                        app_clone.emit("transcription-warning", error.to_string());
+                                }
+                                Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
+                                    stats.record_failure(WorkerFailureCategory::UnsupportedLanguage);
+                                    let _ =
+                                        app_clone.emit("transcription-warning", error.to_string());
+                                }
                             }
                         }
                     }
@@ -443,6 +446,40 @@ pub fn start_transcription_task<R: Runtime>(
             final_queued, final_completed
         );
     })
+}
+
+/// Split a long 16kHz speech segment where the voice changes, so each speaker's
+/// words become their own transcript line. Without the voice model, or for
+/// short segments, the chunk is returned unchanged.
+async fn split_chunk_by_speaker(
+    session: &Arc<tokio::sync::Mutex<crate::speaker::session::LiveSpeakerSession>>,
+    chunk: AudioChunk,
+) -> Vec<AudioChunk> {
+    use crate::speaker::segmenter::{split_by_speaker_blocking, MIN_SPLIT_INPUT};
+    if chunk.sample_rate != 16000 || chunk.data.len() < MIN_SPLIT_INPUT {
+        return vec![chunk];
+    }
+    let Some(embedder) = session.lock().await.embedder() else {
+        return vec![chunk];
+    };
+    let samples = Arc::new(chunk.data);
+    let pieces = split_by_speaker_blocking(embedder, samples.clone()).await;
+    if pieces.len() > 1 {
+        perf_debug!(
+            "Split {:.1}s speech segment into {} parts at voice changes",
+            samples.len() as f64 / 16000.0,
+            pieces.len()
+        );
+    }
+    pieces
+        .into_iter()
+        .map(|range| AudioChunk {
+            data: samples[range.clone()].to_vec(),
+            timestamp: chunk.timestamp + range.start as f64 / 16000.0,
+            device_type: chunk.device_type.clone(),
+            ..chunk
+        })
+        .collect()
 }
 
 /// Transcribe audio chunk using the appropriate provider (Whisper, Parakeet, or trait-based)

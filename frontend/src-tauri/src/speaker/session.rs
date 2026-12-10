@@ -55,6 +55,10 @@ impl LiveSpeakerSession {
         self.embedder.is_some()
     }
 
+    pub fn embedder(&self) -> Option<SharedEmbedder> {
+        self.embedder.clone()
+    }
+
     pub async fn attribute(&mut self, samples: Option<Vec<f32>>, source: Source, start: f64, end: f64) -> Option<Assignment> {
         let embedder = self.embedder.clone()?;
         let embedding = match samples {
