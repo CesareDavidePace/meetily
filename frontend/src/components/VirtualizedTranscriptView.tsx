@@ -10,6 +10,8 @@ import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 import { speakerColorClass } from "@/lib/speakers";
+import { SpeakerOption, SpeakerPicker } from "./SpeakerPicker";
+import { UserRound } from "lucide-react";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -35,6 +37,10 @@ export interface VirtualizedTranscriptViewProps {
     totalCount?: number;
     loadedCount?: number;
     onLoadMore?: () => void;
+
+    // Speaker correction (meeting details only)
+    speakerOptions?: SpeakerOption[];
+    onChangeSpeaker?: (segmentId: string, speaker: SpeakerOption | null) => void;
 }
 
 // Threshold for enabling virtualization (below this, use simple rendering)
@@ -85,6 +91,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence,
     speakerLabel,
     speakerKey,
+    speakerOptions,
+    onChangeSpeaker,
 }: {
     id: string;
     timestamp: number;
@@ -94,11 +102,35 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence: boolean;
     speakerLabel?: string;
     speakerKey?: string;
+    speakerOptions?: SpeakerOption[];
+    onChangeSpeaker?: (segmentId: string, speaker: SpeakerOption | null) => void;
 }) {
     const displayText = cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const editable = !!onChangeSpeaker && !!speakerOptions;
+    const pick = (children: React.ReactNode) =>
+        editable ? (
+            <SpeakerPicker
+                options={speakerOptions!}
+                currentId={speakerKey}
+                onSelect={option => onChangeSpeaker!(id, option)}
+            >
+                {children}
+            </SpeakerPicker>
+        ) : (
+            children
+        );
 
     return (
-        <div id={`segment-${id}`} className="mb-3">
+        <div id={`segment-${id}`} className="group relative mb-3">
+            {editable && !speakerLabel && pick(
+                <button
+                    type="button"
+                    title="Change speaker"
+                    className="absolute -left-1 top-6 rounded p-0.5 text-gray-400 opacity-0 hover:bg-gray-100 hover:text-gray-700 group-hover:opacity-100"
+                >
+                    <UserRound className="h-3.5 w-3.5" />
+                </button>
+            )}
             <div className="flex items-start gap-2">
                 <Tooltip>
                     <TooltipTrigger>
@@ -113,8 +145,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     </TooltipContent>
                 </Tooltip>
                 <div className="flex-1">
-                    {speakerLabel && (
-                        <p className={`text-xs font-semibold mb-0.5 ${speakerColorClass(speakerKey ?? speakerLabel)}`}>
+                    {speakerLabel && pick(
+                        <p
+                            className={`text-xs font-semibold mb-0.5 ${speakerColorClass(speakerKey ?? speakerLabel)} ${editable ? 'cursor-pointer hover:underline' : ''}`}
+                            title={editable ? 'Change speaker' : undefined}
+                        >
                             {speakerLabel}
                         </p>
                     )}
@@ -145,6 +180,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     totalCount = 0,
     loadedCount = 0,
     onLoadMore,
+    speakerOptions,
+    onChangeSpeaker,
 }) => {
     // Create scroll ref first - shared between virtualizer and auto-scroll hook
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -319,6 +356,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         showConfidence={showConfidence}
                                         speakerLabel={speakerTurnLabel(segments, segment, virtualRow.index)}
                                         speakerKey={segment.speakerId}
+                                        speakerOptions={speakerOptions}
+                                        onChangeSpeaker={onChangeSpeaker}
                                     />
                                 </div>
                             );
@@ -377,6 +416,8 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         showConfidence={showConfidence}
                                         speakerLabel={speakerTurnLabel(segments, segment, segmentIndex)}
                                         speakerKey={segment.speakerId}
+                                        speakerOptions={speakerOptions}
+                                        onChangeSpeaker={onChangeSpeaker}
                                     />
                                 </motion.div>
                             );

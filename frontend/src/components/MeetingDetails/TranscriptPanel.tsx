@@ -4,8 +4,10 @@ import { Transcript, TranscriptSegmentData } from '@/types';
 import { TranscriptView } from '@/components/TranscriptView';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
-import { useMemo } from 'react';
-import { speakerLabelOf } from '@/lib/speakers';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from 'sonner';
+import { speakerLabelOf, speakerService } from '@/lib/speakers';
+import { SpeakerOption } from '@/components/SpeakerPicker';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -50,8 +52,14 @@ export function TranscriptPanel({
   meetingFolderPath,
   onRefetchTranscripts,
 }: TranscriptPanelProps) {
+  // Speakers offered when correcting who said a line: this meeting's speakers
+  // first, then named voices from the library.
+  const [speakerOptions, setSpeakerOptions] = useState<SpeakerOption[] | undefined>();
+  // Local corrections, applied on top of the loaded segments until they reload.
+  const [speakerOverrides, setSpeakerOverrides] = useState<Record<string, SpeakerOption | null>>({});
+
   // Convert transcripts to segments if pagination is not used but we want virtualization
-  const convertedSegments = useMemo(() => {
+  const baseSegments = useMemo(() => {
     if (usePagination && segments) {
       return segments;
     }
@@ -66,6 +74,53 @@ export function TranscriptPanel({
       speakerLabel: speakerLabelOf(t),
     }));
   }, [transcripts, usePagination, segments]);
+
+  useEffect(() => {
+    setSpeakerOverrides({});
+  }, [baseSegments]);
+
+  useEffect(() => {
+    if (!meetingId || isRecording) return;
+    let cancelled = false;
+    Promise.all([speakerService.meetingSpeakers(meetingId), speakerService.listProfiles()])
+      .then(([meetingSpeakers, profiles]) => {
+        if (cancelled) return;
+        const inMeeting = new Set(meetingSpeakers.map(s => s.speaker_id));
+        setSpeakerOptions([
+          ...meetingSpeakers.map(s => ({ id: s.speaker_id, label: s.label, inMeeting: true })),
+          ...profiles
+            .filter(p => !inMeeting.has(p.id) && (p.name || p.is_self))
+            .map(p => ({ id: p.id, label: p.name ?? 'Me', inMeeting: false })),
+        ]);
+      })
+      .catch(() => setSpeakerOptions(undefined));
+    return () => {
+      cancelled = true;
+    };
+  }, [meetingId, isRecording, baseSegments]);
+
+  const convertedSegments = useMemo(
+    () =>
+      baseSegments.map(segment => {
+        if (!(segment.id in speakerOverrides)) return segment;
+        const override = speakerOverrides[segment.id];
+        return { ...segment, speakerId: override?.id, speakerLabel: override?.label };
+      }),
+    [baseSegments, speakerOverrides]
+  );
+
+  const changeSpeaker = useCallback(async (segmentId: string, speaker: SpeakerOption | null) => {
+    setSpeakerOverrides(prev => ({ ...prev, [segmentId]: speaker }));
+    try {
+      await speakerService.setSegmentSpeaker(segmentId, speaker?.id ?? null);
+    } catch (error) {
+      setSpeakerOverrides(prev => {
+        const { [segmentId]: _, ...rest } = prev;
+        return rest;
+      });
+      toast.error('Could not change the speaker', { description: String(error) });
+    }
+  }, []);
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
@@ -97,6 +152,8 @@ export function TranscriptPanel({
           totalCount={totalCount}
           loadedCount={loadedCount}
           onLoadMore={onLoadMore}
+          speakerOptions={meetingId && !isRecording ? speakerOptions : undefined}
+          onChangeSpeaker={meetingId && !isRecording ? changeSpeaker : undefined}
         />
       </div>
 
